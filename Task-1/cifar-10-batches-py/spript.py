@@ -1,184 +1,153 @@
-# -*- coding: utf-8 -*-
-"""
-CIFAR-10: Appearance-based k-NN classifier on fixed-bin histograms.
-- Classes: automobile(1), deer(4), ship(8)
-- Features: grayscale OR RGB histograms with a fixed binning (51 bins/channel)
-- Options: normalization, k>1, L1/L2 metrics
-"""
 
 import os
 import pickle
 import numpy as np
-from collections import Counter
-from typing import Tuple, List
 
-# CONFIG 
-DATA_BATCH_1_PATH = "/Users/babaiyldaeva/Desktop/CV1/Task-1/cifar-10-batches-py/data_batch_1"  # Show the path
-TARGET_CLASSES = [1, 4, 8]
+DATA_DIR = os.environ.get("CIFAR10_DIR", "./cifar-10-batches-py")
+
+TARGET_LABELS = [1, 4, 8]
+
 N_TRAIN_PER_CLASS = 30
-NBINS = 51
-BINS = np.linspace(0, 256, NBINS + 1)  # 52 boundaries → 51 intervals, 255 falls into the last one
-COLOR_MODE = "gray"   # "gray" or "rgb"
-NORMALIZE = True      # Normalization of histograms so that their sums equal 1
-K = 3                 # k-NN (can be 1, 3, 5, …)
-METRIC = "l2"         # "l2" or "l1"
 
-# IO 
-def load_cifar_batch(path: str) -> Tuple[np.ndarray, List[int]]:
-    with open(path, "rb") as f:
-        batch = pickle.load(f, encoding="latin1")
-    return batch["data"], batch["labels"]
+# Number of test images per class from test_batch
+N_TEST_PER_CLASS = 10
 
-# IMAGE UTILS 
-def split_rgb(img_flat: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    r = img_flat[0:1024].reshape(32, 32)
-    g = img_flat[1024:2048].reshape(32, 32)
-    b = img_flat[2048:3072].reshape(32, 32)
-    return r.astype(np.float32), g.astype(np.float32), b.astype(np.float32)
+DEFAULT_BINS_EDGES = np.arange(0, 256 + 5, 5)
 
-def to_gray(r: np.ndarray, g: np.ndarray, b: np.ndarray) -> np.ndarray:
-    return (r + g + b) / 3.0
 
-def hist_1ch(arr: np.ndarray, bins: np.ndarray) -> np.ndarray:
-    h, _ = np.histogram(arr, bins=bins)
-    h = h.astype(np.float32)
+
+def load_batch(file_path):
+    with open(file_path, "rb") as f:
+        d = pickle.load(f, encoding="latin1")
+    data = d["data"]  # shape (10000, 3072)
+    labels = d["labels"]  # list of 10000 ints
+    return data, np.array(labels, dtype=np.int32)
+
+
+def split_rgb(raw_row):
+    """raw_row: shape (3072,), first 1024 red, next 1024 green, last 1024 blue"""
+    red = raw_row[:1024].reshape(32, 32)
+    green = raw_row[1024:2048].reshape(32, 32)
+    blue = raw_row[2048:].reshape(32, 32)
+    return red, green, blue
+
+
+def to_grayscale_avg(red, green, blue):
+    """Grayscale by averaging: (R + G + B) / 3. Return float64 image in [0, 255]."""
+    # convert to float to avoid uint8 overflow
+    gray = (red.astype(np.float64) + green.astype(np.float64) + blue.astype(np.float64)) / 3.0
+    return gray
+
+
+def histogram_fixed_bins(gray_img, bin_edges):
+    """Return normalized histogram over fixed bin_edges for a grayscale image."""
+    h, _ = np.histogram(gray_img.ravel(), bins=bin_edges)
+    # normalize to sum to 1 to form a distribution
+    h = h.astype(np.float64)
+    total = h.sum()
+    if total > 0:
+        h /= total
     return h
 
-def feature_vector(img_flat: np.ndarray) -> np.ndarray:
-    r, g, b = split_rgb(img_flat)
-    if COLOR_MODE == "rgb":
-        h_r = hist_1ch(r, BINS)
-        h_g = hist_1ch(g, BINS)
-        h_b = hist_1ch(b, BINS)
-        feat = np.concatenate([h_r, h_g, h_b], axis=0)  # length = NBINS * 3
-    else:
-        gray = to_gray(r, g, b)
-        feat = hist_1ch(gray, BINS)  #length = NBINS
 
-    if NORMALIZE:
-        s = np.sum(feat)
-        if s > 0:
-            feat = feat / s
-    return feat.astype(np.float32)
+def build_set(data, labels, target_labels, per_class, bin_edges):
+    """
+    Extract the first `per_class` images for each class in target_labels.
+    Return (features, y) where features are histograms and y are class labels.
+    """
+    feats = []
+    ys = []
+    # For each target class, iterate over dataset in order and pick first per_class samples
+    for tl in target_labels:
+        idxs = np.where(labels == tl)[0]
+        if len(idxs) == 0:
+            raise RuntimeError(f"No samples found for label {tl}. Did you load the correct split?")
+        chosen = idxs[:per_class]
+        for i in chosen:
+            r, g, b = split_rgb(data[i, :])
+            gray = to_grayscale_avg(r, g, b)
+            h = histogram_fixed_bins(gray, bin_edges)
+            feats.append(h)
+            ys.append(tl)
+    X = np.vstack(feats)  # shape (n_samples, n_bins)
+    y = np.array(ys, dtype=np.int32)
+    return X, y
 
-# DATA PREP 
-def build_dataset(
-    data: np.ndarray, labels: List[int],
-    class_ids: List[int], n_train_per_class: int
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    X_train, y_train, X_test, y_test = [], [], [], []
-    labels_arr = np.array(labels)
 
-    for c in class_ids:
-        idx = np.where(labels_arr == c)[0]
-        if len(idx) < n_train_per_class:
-            raise ValueError(f"In class {c}, there are fewer than {n_train_per_class} images.")
-        train_idx = idx[:n_train_per_class]
-        test_idx  = idx[n_train_per_class:]
+def l2_distances(a, B):
+    """
+    Compute L2 distances from vector a to each row of B.
+    a: shape (d,), B: shape (n, d) -> returns shape (n,)
+    """
+    # Efficient computation: ||a - b||^2 = ||a||^2 + ||b||^2 - 2 a·b
+    a2 = np.dot(a, a)
+    B2 = np.einsum("ij,ij->i", B, B)
+    ab = B @ a
+    d2 = np.maximum(a2 + B2 - 2.0 * ab, 0.0)
+    return np.sqrt(d2)
 
-        for i in train_idx:
-            X_train.append(feature_vector(data[i]))
-            y_train.append(c)
-        for i in test_idx:
-            X_test.append(feature_vector(data[i]))
-            y_test.append(c)
 
-    return np.vstack(X_train), np.array(y_train), np.vstack(X_test), np.array(y_test)
-
-#k-NN (k-nearest neighbors)
-def pairwise_dists(x: np.ndarray, Y: np.ndarray, metric: str = "l2") -> np.ndarray:
-    if metric == "l1":
-        return np.sum(np.abs(Y - x), axis=1)
-    # L2 (Euclidean distance)
-    return np.sqrt(np.sum((Y - x) ** 2, axis=1))
-
-def knn_predict(X_train: np.ndarray, y_train: np.ndarray, X_test: np.ndarray,
-                k: int = 1, metric: str = "l2") -> np.ndarray:
+def nearest_neighbor_predict(X_train, y_train, X_test):
     preds = []
-    for x in X_test:
-        d = pairwise_dists(x, X_train, metric=metric)
-        nn_idx = np.argpartition(d, kth=min(k, len(d)-1))[:k]
-        d_local = d[nn_idx]
-        y_local = y_train[nn_idx]
-
-        votes = Counter(y_local)
-        max_count = max(votes.values())
-        candidates = [cls for cls, cnt in votes.items() if cnt == max_count]
-
-        if len(candidates) == 1:
-            preds.append(candidates[0])
-        else:
-            #select the class with the minimum distance among the candidates
-            best = min(candidates, key=lambda c: np.min(d_local[y_local == c]))
-            preds.append(best)
-    return np.array(preds, dtype=np.int64)
+    for i in range(X_test.shape[0]):
+        dists = l2_distances(X_test[i], X_train)
+        nn_idx = np.argmin(dists)
+        preds.append(y_train[nn_idx])
+    return np.array(preds, dtype=np.int32)
 
 
-
-# METRICS 
-def accuracy(y_true: np.ndarray, y_pred: np.ndarray) -> float:
-    return float(np.mean(y_true == y_pred))
-
-def confusion_matrix(y_true: np.ndarray, y_pred: np.ndarray, labels: List[int]) -> np.ndarray:
-    L = {c: i for i, c in enumerate(labels)}
-    cm = np.zeros((len(labels), len(labels)), dtype=int)
-    for t, p in zip(y_true, y_pred):
-        cm[L[t], L[p]] += 1
-    return cm
-
-def per_class_accuracy(y_true: np.ndarray, y_pred: np.ndarray, labels: List[int]) -> List[Tuple[int, float, int]]:
-    out = []
-    for c in labels:
-        idx = np.where(y_true == c)[0]
-        acc = accuracy(y_true[idx], y_pred[idx]) if len(idx) else float("nan")
-        out.append((c, acc, len(idx)))
-    return out
-
-# MAIN
-def main():
-    if not os.path.exists(DATA_BATCH_1_PATH):
-        raise FileNotFoundError(f"File not found: {DATA_BATCH_1_PATH}")
-    print('                                         ')
-
-    print("Loading CIFAR-10 data_batch_1 .")
-    data, labels = load_cifar_batch(DATA_BATCH_1_PATH)
-    print('                                         ')
+def accuracy(y_true, y_pred):
+    return float((y_true == y_pred).sum()) / len(y_true)
 
 
-    print("Building datasets...")
-    X_train, y_train, X_test, y_test = build_dataset(
-        data, labels, TARGET_CLASSES, N_TRAIN_PER_CLASS
-    )
-    print('                                         ')
+def run_experiment(bin_edges):
+    # Load training batch 1
+    train_path = os.path.join(DATA_DIR, "data_batch_1")
+    if not os.path.isfile(train_path):
+        raise FileNotFoundError(
+            f"Could not find '{train_path}'. Please download/extract CIFAR-10 (Python) and set DATA_DIR."
+        )
+    train_data, train_labels = load_batch(train_path)
 
-    print(f"Train: {X_train.shape}, Test: {X_test.shape}")
-    feat_dim = X_train.shape[1]
-    print(f"Feature dim: {feat_dim}  | MODE={COLOR_MODE}  NORMALIZE={NORMALIZE}  k={K}  metric={METRIC}")
-    print('                                         ')
+    # Build training set (first 30 per class in labels 1,4,8)
+    X_train, y_train = build_set(train_data, train_labels, TARGET_LABELS, N_TRAIN_PER_CLASS, bin_edges)
 
-    print("k-NN predictions...")
-    y_pred = knn_predict(X_train, y_train, X_test, k=K, metric=METRIC)
+    # Load test batch
+    test_path = os.path.join(DATA_DIR, "test_batch")
+    if not os.path.isfile(test_path):
+        raise FileNotFoundError(
+            f"Could not find '{test_path}'. Please download/extract CIFAR-10 (Python) and set DATA_DIR."
+        )
+    test_data, test_labels = load_batch(test_path)
+
+    # Build test set (first 10 per class in labels 1,4,8)
+    X_test, y_test = build_set(test_data, test_labels, TARGET_LABELS, N_TEST_PER_CLASS, bin_edges)
+
+    # Predict with NN
+    y_pred = nearest_neighbor_predict(X_train, y_train, X_test)
     acc = accuracy(y_test, y_pred)
-    print(f"\nOverall accuracy: {acc:.4f}")
-    print('                                         ')
+    return acc, (y_test, y_pred)
 
-    # By classes
-    print("\nPer-class accuracy:")
-    print('                                         ')
 
-    for c, a, n in per_class_accuracy(y_test, y_pred, TARGET_CLASSES):
-        print(f"  class {c}: n={n:<4d} acc={a:.4f}")
-    print('                                         ')
+def main():
+    print("=== Task 1: Nearest-Neighbor on CIFAR-10 grayscale histograms ===")
+    print(f"DATA_DIR = {DATA_DIR}")
+    print("Target labels: automobile(1), deer(4), ship(8)")
+    print(f"Train per class: {N_TRAIN_PER_CLASS}, Test per class: {N_TEST_PER_CLASS}")
 
-    # Confusion matrix
-    print("\nConfusion matrix (rows=true, cols=pred):")
-    cm = confusion_matrix(y_test, y_pred, TARGET_CLASSES)
-    header = "      " + " ".join([f"{c:>6d}" for c in TARGET_CLASSES])
-    print(header)
+    # a) Baseline with 51 bins (width 5)
+    acc51, _ = run_experiment(DEFAULT_BINS_EDGES)
+    print(f"[51 bins] Accuracy = {acc51:.4f}")
 
-    for i, c in enumerate(TARGET_CLASSES):
-        row = " ".join([f"{v:6d}" for v in cm[i]])
-        print(f"{c:>6d} {row}")
+    # b) Try with 2, 10, 255 bins by constructing fixed edges across [0,255]
+    for nbins in [2, 10, 255]:
+        # Create equal-width bins across [0, 255]; edges length = nbins+1
+        # Add a small epsilon to include 255 in last bin: make the last edge 256.
+        edges = np.linspace(0, 256, nbins + 1)
+        acc, _ = run_experiment(edges)
+        print(f"[{nbins} bins] Accuracy = {acc:.4f}")
+
+  
 
 if __name__ == "__main__":
     main()
